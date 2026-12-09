@@ -1,32 +1,187 @@
-# Mantem os projetos Supabase "listajota" e "listafnc" ativos.
-# O plano gratuito pausa o projeto apos ~7 dias sem atividade; este job faz
-# uma consulta leve no banco a cada 2 dias para evitar a pausa.
-# As chaves usadas sao as publishable (publicas por design).
+# Mantem o projeto do Supabase "listajota" acordado (mesmo esquema da listafnc).
+#
+# No plano free, projeto sem atividade por cerca de 7 dias e pausado - e
+# projeto pausado nao recebe o postback da PerfectPay: a venda e aprovada,
+# a compra nao e gravada, e o comprador nao consegue se liberar nem logar.
+#
+# Em 22/11/2026 o listajota foi pausado mesmo com o ping antigo passando, e
+# ninguem ficou sabendo: o job falhou 8 vezes seguidas em silencio. Por isso
+# agora ha alarme (e-mail + issue) e o ping roda todo dia.
+
 name: Supabase keep-alive
 
 on:
   schedule:
-    - cron: "0 12 */2 * *" # a cada 2 dias, 12:00 UTC
-  workflow_dispatch: # permite rodar manualmente pela aba Actions
+    # Todo dia. A pausa so vem aos ~7 dias; o GitHub pode atrasar ou pular
+    # execucoes (o agendamento e "quando der"), entao folga nunca e demais.
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      simular_falha:
+        description: "Fingir que o Supabase caiu, para testar o alarme"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
 
 jobs:
-  ping:
+  acordar:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - nome: listajota
-            url: https://psspiwoxfapkghavdodi.supabase.co
-            chave: sb_publishable_09JkNt0mmCBJWUn--t6NFw_DvIN9bi1
-          - nome: listafnc
-            url: https://syikoanvfyhzyefptbtn.supabase.co
-            chave: sb_publishable_ftY-qFYAz4bQ8QxVTCHfhw_KweqVk-_
     steps:
-      - name: Ping no banco (${{ matrix.nome }})
+      - uses: actions/checkout@v4
+
+      # URL e chave saem do proprio supabase-config.js: a chave publishable ja
+      # e publica (esta no site), e lendo de la o monitor acompanha sozinho
+      # se ela for trocada um dia.
+      - name: Checar o Supabase
+        id: checar
+        env:
+          SIMULAR: ${{ inputs.simular_falha }}
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" \
-            "${{ matrix.url }}/rest/v1/categorias?select=id&limit=1" \
-            -H "apikey: ${{ matrix.chave }}")
-          echo "${{ matrix.nome }}: HTTP $status"
-          if [ "$status" -ge 400 ]; then exit 1; fi
+          if [ "$SIMULAR" = "true" ]; then
+            echo "SIMULACAO: fingindo que o Supabase caiu."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "codigo=simulado" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          url=$(sed -n 's/.*SUPABASE_URL = "\([^"]*\)".*/\1/p' supabase-config.js)
+          chave=$(sed -n 's/.*SUPABASE_PUBLISHABLE_KEY = "\([^"]*\)".*/\1/p' supabase-config.js)
+
+          if [ -z "$url" ] || [ -z "$chave" ]; then
+            echo "Nao consegui ler URL/chave de supabase-config.js - o arquivo mudou de formato?"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "codigo=config" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # /rest/v1 passa pelo PostgREST e pelo banco de verdade; o auth
+          # health toca o servico de login, que e o que o cliente usa.
+          codigo=$(curl -s -o /tmp/corpo -w "%{http_code}" --max-time 30 \
+            "$url/rest/v1/categorias?select=chave&limit=1&apikey=$chave" || echo "000")
+          echo "rest: $codigo  corpo: $(head -c 200 /tmp/corpo)"
+
+          auth=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 \
+            "$url/auth/v1/health" -H "apikey: $chave" || echo "000")
+          echo "auth: $auth"
+
+          if [ "$codigo" = "200" ] && [ "$auth" = "200" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "codigo=rest $codigo / auth $auth" >> "$GITHUB_OUTPUT"
+          fi
+
+      # O GitHub desativa agendamento em repositorio sem commits por 60 dias -
+      # o proprio keep-alive dormiria junto. Um commit de vez em quando zera
+      # esse contador, so quando ja faz tempo, para nao encher o historico.
+      - name: Renovar a atividade do repositorio
+        if: always()
+        run: |
+          ultimo=$(git log -1 --format=%ct)
+          agora=$(date +%s)
+          dias=$(( (agora - ultimo) / 86400 ))
+          echo "ultimo commit foi ha $dias dias"
+
+          if [ "$dias" -lt 50 ]; then
+            echo "repositorio ativo, nada a fazer"
+            exit 0
+          fi
+
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/ultima-checagem.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/ultima-checagem.txt
+          git commit -m "keep-alive: marca de atividade (evita o corte de 60 dias)"
+          git push
+
+      # Enviado com curl, sem action de terceiro: uma action externa rodaria
+      # com permissao de escrita neste repositorio.
+      - name: Avisar por e-mail
+        if: steps.checar.outputs.ok != 'true'
+        env:
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_PASS: ${{ secrets.MAIL_PASS }}
+        run: |
+          if [ -z "$MAIL_PASS" ] || [ -z "$MAIL_USER" ]; then
+            echo "Segredos MAIL_USER/MAIL_PASS nao configurados - pulando o e-mail."
+            exit 0
+          fi
+
+          {
+            echo "From: Monitor ListaJota <$MAIL_USER>"
+            echo "To: gfantinss@hotmail.com"
+            echo "Subject: [ListaJota] ALERTA: o Supabase nao respondeu"
+            echo "Content-Type: text/plain; charset=UTF-8"
+            echo
+            echo "A checagem automatica do banco da ListaJota falhou."
+            echo
+            echo "Resposta recebida: ${{ steps.checar.outputs.codigo }} (esperado: 200)"
+            echo "Quando: $(date -u +'%d/%m/%Y %H:%M') UTC"
+            echo
+            echo "Enquanto isso, ninguem consegue logar na area de membros, uma"
+            echo "venda aprovada NAO sera gravada e o comprador nao libera o acesso."
+            echo
+            echo "Para resolver: abra https://supabase.com/dashboard/project/psspiwoxfapkghavdodi"
+            echo "e, se estiver pausado, clique em Restore."
+            echo
+            echo "Detalhes da execucao:"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > /tmp/email.txt
+
+          curl --silent --show-error --ssl-reqd \
+            --url "smtps://smtp.gmail.com:465" \
+            --user "$MAIL_USER:$MAIL_PASS" \
+            --mail-from "$MAIL_USER" \
+            --mail-rcpt "gfantinss@hotmail.com" \
+            --upload-file /tmp/email.txt
+
+          echo "E-mail de alerta enviado."
+
+      # Alerta que nao depende de segredo nenhum: o GitHub avisa por e-mail
+      # o dono do repositorio quando uma issue e aberta.
+      - name: Abrir issue de alerta
+        if: steps.checar.outputs.ok != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          aberta=$(gh issue list --state open --label keep-alive --json number --jq '.[0].number' 2>/dev/null || echo "")
+          if [ -n "$aberta" ]; then
+            echo "Ja existe a issue #$aberta aberta para esta queda."
+            exit 0
+          fi
+
+          gh label create keep-alive --color B60205 --description "Supabase fora do ar" 2>/dev/null || true
+
+          gh issue create \
+            --title "Supabase da ListaJota nao respondeu - login e vendas parados" \
+            --label keep-alive \
+            --body "$(cat <<CORPO
+          A checagem automatica falhou.
+
+          **Resposta:** \`${{ steps.checar.outputs.codigo }}\` (esperado \`200\`)
+          **Quando:** $(date -u +'%d/%m/%Y %H:%M') UTC
+
+          O motivo mais provavel e o projeto ter sido pausado no plano free.
+
+          **O que esta quebrado agora:** ninguem loga na area de membros, uma
+          venda aprovada nao e gravada e o comprador nao libera o acesso.
+
+          **Como resolver:** abra o [painel do projeto](https://supabase.com/dashboard/project/psspiwoxfapkghavdodi)
+          e clique em *Restore* se estiver pausado.
+
+          Feche esta issue depois de resolver - a proxima queda abre outra.
+
+          [Execucao que detectou]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          CORPO
+          )"
+
+          echo "Issue de alerta aberta."
+
+      - name: Marcar a execucao como falha
+        if: steps.checar.outputs.ok != 'true'
+        run: |
+          echo "Supabase respondeu ${{ steps.checar.outputs.codigo }}."
+          exit 1
