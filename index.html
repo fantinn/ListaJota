@@ -254,16 +254,6 @@
     @media (prefers-reduced-motion: reduce) {
       .marquee-track { animation: none; justify-content: center; width: 100%; flex-wrap: wrap; }
       .marquee-track span:last-child { display: none; }
-      .cat-marquee {
-        overflow-x: auto;
-        -webkit-mask-image: none;
-        mask-image: none;
-      }
-      .cat-grid {
-        animation: none;
-        width: max-content;
-      }
-      .cat-item[aria-hidden="true"] { display: none; }
     }
 
     /* ===== HERO ===== */
@@ -1540,6 +1530,12 @@
         animation-duration: 0.01ms !important;
         animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
+      }
+      /* O carrossel "O que vem na lista" roda em loop sempre, a pedido: com
+         as animacoes do Windows desligadas ele travava pela metade. */
+      .cat-grid {
+        animation-duration: 24s !important;
+        animation-iteration-count: infinite !important;
       }
       body.loading .page-content { visibility: visible; }
       [data-reveal], .cat-item, .step-card, .audience-card,
